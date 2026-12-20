@@ -1,78 +1,99 @@
 import os
 import sys
 
-# Peer/unit tables depend only on the grid size, so build each size once
-# and reuse it for every puzzle in the file.
-_tables = {}
+# Candidate sets are bitmasks over values 1..N (N <= 8), so every mask
+# fits in one byte and the hot operations become table lookups:
+# population count, the values strictly above a mask's lowest bit
+# (what a larger neighbour may still take) and below its highest bit
+# (what a smaller neighbour may still take).
+POP = tuple(bin(i).count("1") for i in range(256))
+ABOVE = tuple((~(((i & -i) << 1) - 1)) & 255 if i else 0 for i in range(256))
+BELOW = tuple((1 << (i.bit_length() - 1)) - 1 if i else 0 for i in range(256))
+# Weight of an undecided peer by its candidate count, for branching.
+PEER_W = (0.0, 0.0, 1.0, 0.5, 1 / 3, 0.25, 0.2, 1 / 6, 1 / 7)
+
+# Peer/unit layouts depend only on the grid size; build each once.
+_layouts = {}
 
 
-def tables(n):
-    t = _tables.get(n)
-    if t is None:
-        m = n * n
+def layout(n):
+    got = _layouts.get(n)
+    if got is None:
         peers = []
-        for i in range(m):
+        for i in range(n * n):
             r, c = divmod(i, n)
             peers.append(tuple(
-                [r * n + cc for cc in range(n) if cc != c] +
-                [rr * n + c for rr in range(n) if rr != r]))
+                [r * n + x for x in range(n) if x != c] +
+                [x * n + c for x in range(n) if x != r]))
         units = [tuple(r * n + c for c in range(n)) for r in range(n)]
         units += [tuple(r * n + c for r in range(n)) for c in range(n)]
-        row_unit = [i // n for i in range(m)]
-        col_unit = [n + i % n for i in range(m)]
-        t = (tuple(peers), tuple(units), row_unit, col_unit)
-        _tables[n] = t
-    return t
+        row_of = [i // n for i in range(n * n)]
+        col_of = [n + i % n for i in range(n * n)]
+        got = (tuple(peers), tuple(units), row_of, col_of)
+        _layouts[n] = got
+    return got
 
 
 def solve(n, givens, ineqs):
     m = n * n
     full = (1 << n) - 1
-    peers, units, row_unit, col_unit = tables(n)
-    given_count = sum(1 for g in givens if g)
-    # Sparse large grids search deep enough that rescanning every row
-    # and column for hidden singles after each guess dominates; there
-    # only units containing a changed cell are rescanned. Dense or
-    # small grids finish shallow, where the bookkeeping would cost
+    peers, units, row_of, col_of = layout(n)
+    given_count = 0
+    for g in givens:
+        if g:
+            given_count += 1
+    # On sparse large grids the search runs deep and rescanning every
+    # row and column for hidden singles after each guess dominates;
+    # there only units holding a changed cell are rescanned. Dense or
+    # small grids finish shallow, where that bookkeeping would cost
     # more than the full scan it saves.
     dirty_mode = n >= 7 and given_count * 3 <= m
-    # Naked pairs pay off only on near-empty 8x8 grids, where the
-    # extra unit scan is repaid by the search nodes it prunes; on
-    # denser grids the scan costs more than it saves.
+    # Naked pairs repay their unit scan only on near-empty 8x8 grids,
+    # where the nodes they prune are expensive; elsewhere they do not.
     naked_pairs = n >= 8 and given_count <= 8
 
-    # bigger[a]: cells that must exceed a; smaller[a]: cells below a
-    bigger = [[] for _ in range(m)]
-    smaller = [[] for _ in range(m)]
-    degree = [0] * m
+    # adj[a] holds (other, +1) when other must exceed a, (other, -1)
+    # when other must stay below a, so one pass applies both bounds.
+    adj = [[] for _ in range(m)]
     for a, b in ineqs:
-        bigger[a].append(b)
-        smaller[b].append(a)
-        degree[a] += 1
-        degree[b] += 1
-    max_degree = max(degree)
+        adj[a].append((b, 1))
+        adj[b].append((a, -1))
+    adj = [tuple(x) for x in adj]
+    pop = POP
+    above = ABOVE
+    below = BELOW
+    peer_w = PEER_W
 
     def propagate(mask, queue, root=False):
         inq = bytearray(m)
         for cell in queue:
             inq[cell] = 1
-        dirty = bytearray(2 * n)
-        dirty_list = []
         if dirty_mode:
+            dirty = bytearray(2 * n)
+            dlist = []
             if root:
-                dirty_list = list(range(2 * n))
-                for u in dirty_list:
+                dlist = list(range(2 * n))
+                for u in dlist:
                     dirty[u] = 1
             else:
                 # The parent mask is already a hidden-single fixpoint,
                 # so only the guessed cell's units can gain one first;
                 # later changes mark their own units as they happen.
                 for cell in queue:
-                    for u in (row_unit[cell], col_unit[cell]):
-                        if not dirty[u]:
-                            dirty[u] = 1
-                            dirty_list.append(u)
+                    u = row_of[cell]
+                    if not dirty[u]:
+                        dirty[u] = 1
+                        dlist.append(u)
+                    u = col_of[cell]
+                    if not dirty[u]:
+                        dirty[u] = 1
+                        dlist.append(u)
+        else:
+            dirty = None
+            dlist = None
         head = 0
+        qappend = queue.append
+        dappend = dlist.append if dirty_mode else None
         while True:
             while head < len(queue):
                 a = queue[head]
@@ -90,86 +111,77 @@ def solve(n, givens, ineqs):
                                 return False
                             mask[p] = mp
                             if dirty_mode:
-                                for u in (row_unit[p], col_unit[p]):
-                                    if not dirty[u]:
-                                        dirty[u] = 1
-                                        dirty_list.append(u)
+                                u = row_of[p]
+                                if not dirty[u]:
+                                    dirty[u] = 1
+                                    dappend(u)
+                                u = col_of[p]
+                                if not dirty[u]:
+                                    dirty[u] = 1
+                                    dappend(u)
                             if not inq[p]:
                                 inq[p] = 1
-                                queue.append(p)
-                # A bigger cell must exceed a's smallest possible
-                # value; a smaller cell must stay below a's largest.
-                ba = bigger[a]
-                if ba:
-                    keep = full ^ (((ma & -ma) << 1) - 1)
-                    for b in ba:
+                                qappend(p)
+                aa = adj[a]
+                if aa:
+                    keep_big = above[ma] & full
+                    keep_small = below[ma]
+                    for b, sgn in aa:
                         mb = mask[b]
-                        nb = mb & keep
+                        nb = mb & (keep_big if sgn > 0 else keep_small)
                         if nb != mb:
                             if nb == 0:
                                 return False
                             mask[b] = nb
                             if dirty_mode:
-                                for u in (row_unit[b], col_unit[b]):
-                                    if not dirty[u]:
-                                        dirty[u] = 1
-                                        dirty_list.append(u)
+                                u = row_of[b]
+                                if not dirty[u]:
+                                    dirty[u] = 1
+                                    dappend(u)
+                                u = col_of[b]
+                                if not dirty[u]:
+                                    dirty[u] = 1
+                                    dappend(u)
                             if not inq[b]:
                                 inq[b] = 1
-                                queue.append(b)
-                sa = smaller[a]
-                if sa:
-                    keep = (1 << (ma.bit_length() - 1)) - 1
-                    for b in sa:
-                        mb = mask[b]
-                        nb = mb & keep
-                        if nb != mb:
-                            if nb == 0:
-                                return False
-                            mask[b] = nb
-                            if dirty_mode:
-                                for u in (row_unit[b], col_unit[b]):
-                                    if not dirty[u]:
-                                        dirty[u] = 1
-                                        dirty_list.append(u)
-                            if not inq[b]:
-                                inq[b] = 1
-                                queue.append(b)
+                                qappend(b)
             if dirty_mode:
-                if not dirty_list:
+                if not dlist:
                     return True
-                scan = dirty_list
-                dirty_list = []
-                for u in scan:
+                scan_idx = dlist
+                dlist = []
+                dappend = dlist.append
+                for u in scan_idx:
                     dirty[u] = 0
-                scan_units = [units[u] for u in scan]
+                scan_units = [units[u] for u in scan_idx]
             else:
                 scan_units = units
             placed = False
             for unit in scan_units:
+                # One pass gathers everything the unit rules need:
+                # values seen once vs more, values already placed as
+                # singletons, and repeated two-candidate masks.
                 once = 0
                 twice = 0
+                singletons = 0
+                pair_seen = {} if naked_pairs else None
+                pair_masks = [] if naked_pairs else None
                 for cell in unit:
                     mc = mask[cell]
                     twice |= once & mc
                     once |= mc
+                    if mc & (mc - 1) == 0:
+                        singletons |= mc
+                    elif naked_pairs and pop[mc] == 2:
+                        seen = pair_seen.get(mc, 0)
+                        if seen == 1:
+                            pair_masks.append(mc)
+                        elif seen > 1:
+                            return False
+                        pair_seen[mc] = seen + 1
                 if once != full:
                     return False
-                singles = once & ~twice
-                if naked_pairs:
-                    seen_pair = {}
-                    pair_masks = []
-                    for cell in unit:
-                        mc = mask[cell]
-                        if mc.bit_count() == 2:
-                            if mc in seen_pair:
-                                if mc not in pair_masks:
-                                    pair_masks.append(mc)
-                                elif seen_pair[mc] > 1:
-                                    return False
-                                seen_pair[mc] += 1
-                            else:
-                                seen_pair[mc] = 1
+                if pair_masks:
                     for pm in pair_masks:
                         for cell in unit:
                             mc = mask[cell]
@@ -179,59 +191,76 @@ def solve(n, givens, ineqs):
                                     return False
                                 mask[cell] = nm
                                 placed = True
-                                for u in (row_unit[cell],
-                                          col_unit[cell]):
+                                if dirty_mode:
+                                    u = row_of[cell]
                                     if not dirty[u]:
                                         dirty[u] = 1
-                                        dirty_list.append(u)
+                                        dappend(u)
+                                    u = col_of[cell]
+                                    if not dirty[u]:
+                                        dirty[u] = 1
+                                        dappend(u)
                                 if not inq[cell]:
                                     inq[cell] = 1
-                                    queue.append(cell)
-                if not singles:
-                    continue
-                # One pass over the unit: a hidden-single bit sits in
-                # exactly one cell, so intersect instead of rescanning
-                # the unit once per single value.
-                for cell in unit:
-                    mc = mask[cell]
-                    inter = mc & singles
-                    if inter:
-                        if inter & (inter - 1):
-                            return False
-                        if mc != inter:
-                            mask[cell] = inter
-                            placed = True
-                            if dirty_mode:
-                                for u in (row_unit[cell],
-                                          col_unit[cell]):
+                                    qappend(cell)
+                # Hidden singles still needing placement: a value in
+                # exactly one cell of the unit, not already a singleton.
+                singles = once & ~twice & ~singletons
+                if singles:
+                    for cell in unit:
+                        mc = mask[cell]
+                        inter = mc & singles
+                        if inter:
+                            if inter & (inter - 1):
+                                return False
+                            if mc != inter:
+                                mask[cell] = inter
+                                placed = True
+                                if dirty_mode:
+                                    u = row_of[cell]
                                     if not dirty[u]:
                                         dirty[u] = 1
-                                        dirty_list.append(u)
-                            if not inq[cell]:
-                                inq[cell] = 1
-                                queue.append(cell)
+                                        dappend(u)
+                                    u = col_of[cell]
+                                    if not dirty[u]:
+                                        dirty[u] = 1
+                                        dappend(u)
+                                if not inq[cell]:
+                                    inq[cell] = 1
+                                    qappend(cell)
             if not dirty_mode and not placed:
                 return True
-            if dirty_mode and head >= len(queue) and not dirty_list:
+            if dirty_mode and head >= len(queue) and not dlist:
                 return True
 
     def search(mask):
-        # Branch on the undecided cell with fewest candidates (MRV),
-        # ties broken toward the cell in the most inequalities.
-        best = -1
+        # Branch on an undecided cell with fewest candidates (MRV).
+        # Ties go to the cell whose peers are closest to decided --
+        # sum of 1/(candidates-1) over peers -- which measured
+        # consistently faster than a static inequality-degree tiebreak
+        # across sparse and dense batches alike.
         best_cnt = n + 1
-        best_deg = -1
+        cands = []
         for i in range(m):
-            cnt = mask[i].bit_count()
-            if 1 < cnt < best_cnt or (cnt == best_cnt and cnt > 1
-                                      and degree[i] > best_deg):
-                best_cnt = cnt
-                best_deg = degree[i]
-                best = i
-                if cnt == 2 and best_deg == max_degree:
-                    break
-        if best < 0:
+            cnt = pop[mask[i]]
+            if cnt > 1:
+                if cnt < best_cnt:
+                    best_cnt = cnt
+                    cands = [i]
+                elif cnt == best_cnt:
+                    cands.append(i)
+        if not cands:
             return mask
+        best = cands[0]
+        if len(cands) > 1:
+            best_score = -1.0
+            for i in cands:
+                score = 0.0
+                for p in peers[i]:
+                    score += peer_w[pop[mask[p]]]
+                if score > best_score:
+                    best_score = score
+                    best = i
         cand = mask[best]
         while cand:
             bit = cand & -cand
@@ -254,7 +283,7 @@ def solve(n, givens, ineqs):
                 seen[i] = 1
                 queue.append(i)
     # Only givens and inequality endpoints can change anything at the
-    # root; every other cell starts full with no constraints to apply.
+    # root; every other cell starts full with nothing to apply.
     for a, b in ineqs:
         for x in (a, b):
             if not seen[x]:
@@ -268,28 +297,23 @@ def solve(n, givens, ineqs):
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    data = None
-    out_path = None
     try:
         names = [f for f in os.listdir(in_dir) if f.endswith(".in")]
     except OSError:
         names = []
+    out_path = None
     if names:
-        name = names[0]
-        with open(os.path.join(in_dir, name), "rb") as fh:
+        with open(os.path.join(in_dir, names[0]), "rb") as fh:
             data = fh.read()
-        out_path = os.path.join(out_dir, name[:-3] + ".out")
+        out_path = os.path.join(out_dir, names[0][:-3] + ".out")
     else:
         data = sys.stdin.buffer.read()
 
     nums = list(map(int, data.split()))
-    pos = 0
-    t = nums[pos]
-    pos += 1
+    pos = 1
     chunks = []
-    for _ in range(t):
-        n = nums[pos]
-        k = nums[pos + 1]
+    for _ in range(nums[0]):
+        n, k = nums[pos], nums[pos + 1]
         pos += 2
         m = n * n
         givens = nums[pos:pos + m]
